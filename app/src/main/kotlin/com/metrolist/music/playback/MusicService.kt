@@ -4516,7 +4516,7 @@ class MusicService :
                 append(sessionPlayer.repeatMode).append('|')
                 append(sessionPlayer.hasNextMediaItem()).append('|')
                 append(sessionPlayer.hasPreviousMediaItem()).append('|')
-                append(metadata.mediaId).append('|')
+                append(sessionPlayer.currentMediaItem?.mediaId).append('|')
                 append(metadata.title).append('|')
                 append(metadata.artist).append('|')
                 append(metadata.albumTitle).append('|')
