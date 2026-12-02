@@ -59,7 +59,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -879,13 +881,30 @@ constructor(
                 }
 
                 try {
-                    val onlineResults = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
-                        .getOrNull()
-                        ?.items
-                        ?.filterIsInstance<SongItem>()
-                        ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                        ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                        ?.filter { onlineSong ->
+                    val hideExplicit = context.dataStore.get(HideExplicitKey, false)
+                    val hideVideoSongs = context.dataStore.get(HideVideoSongsKey, false)
+                    // The song filter only covers tracks registered with YouTube
+                    // Music; covers, piano arrangements and other uploads live
+                    // under the video filter. Both run in parallel so the extra
+                    // request doesn't stretch the caller's search timeout.
+                    val (songHits, videoHits) = coroutineScope {
+                        val songs = async {
+                            searchOnline(query, YouTube.SearchFilter.FILTER_SONG, hideExplicit, hideVideoSongs)
+                        }
+                        val videos = async {
+                            if (hideVideoSongs) emptyList()
+                            else searchOnline(query, YouTube.SearchFilter.FILTER_VIDEO, hideExplicit, false)
+                        }
+                        songs.await() to videos.await()
+                    }
+                    // Callers usually show only the first page, so reserve a few
+                    // top slots for videos before the songs crowd them out.
+                    val onlineResults = (songHits.take(ONLINE_SONG_SLOTS) +
+                        videoHits.take(ONLINE_VIDEO_SLOTS) +
+                        songHits.drop(ONLINE_SONG_SLOTS) +
+                        videoHits.drop(ONLINE_VIDEO_SLOTS))
+                        .distinctBy { it.id }
+                        .filter { onlineSong ->
                             !allLocalSongs.any { localSong ->
                                 localSong.id == onlineSong.id ||
                                 (localSong.song.title.equals(onlineSong.title, ignoreCase = true) &&
@@ -895,7 +914,7 @@ constructor(
                                      }
                                  })
                             }
-                        } ?: emptyList()
+                        }
 
                     onlineResults.forEach { songItem ->
                         try {
@@ -941,6 +960,24 @@ constructor(
                 LibraryResult.ofItemList(emptyList(), params)
             }
         }
+    }
+
+    private suspend fun searchOnline(
+        query: String,
+        filter: YouTube.SearchFilter,
+        hideExplicit: Boolean,
+        hideVideoSongs: Boolean,
+    ): List<SongItem> = try {
+        YouTube.search(query, filter)
+            .getOrNull()
+            ?.items
+            ?.filterIsInstance<SongItem>()
+            ?.filterExplicit(hideExplicit)
+            ?.filterVideoSongs(hideVideoSongs)
+            .orEmpty()
+    } catch (e: Exception) {
+        reportException(e)
+        emptyList()
     }
 
     override fun onSetMediaItems(
@@ -1286,6 +1323,10 @@ internal fun <T> List<T>.paginate(
 internal const val MAX_ANDROID_AUTO_PAGE_SIZE = 500
 
 private const val TAG = "MediaLibrarySession"
+
+// Leading online search slots: songs first, then videos, then the rest of each.
+private const val ONLINE_SONG_SLOTS = 14
+private const val ONLINE_VIDEO_SLOTS = 6
 
 internal data class AndroidAutoPageRequest(
     val offset: Int,
