@@ -34,6 +34,7 @@ import com.metrolist.innertube.models.PlaylistItem
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.innertube.models.filterExplicit
 import com.metrolist.innertube.models.filterVideoSongs
+import com.metrolist.innertube.pages.WebSearchPage
 import com.metrolist.music.R
 import com.metrolist.music.constants.AndroidAutoSearchLocalLimitKey
 import com.metrolist.music.constants.AutoDownloadOnLikeKey
@@ -80,6 +81,7 @@ import com.metrolist.music.ui.screens.settings.AndroidAutoSection
 import com.metrolist.music.ui.screens.settings.deserializeSections
 import com.metrolist.music.ui.screens.settings.serializeSections
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MediaLibrarySessionCallback
 @Inject
@@ -869,6 +871,7 @@ constructor(
 
             try {
                 val searchResults = mutableListOf<MediaItem>()
+                var searchWarning: String? = null
                 val limit = context.dataStore.get(AndroidAutoSearchLocalLimitKey, 75)
 
                 val allLocalSongs = database.searchSongsExtended(query, limit).first()
@@ -885,9 +888,10 @@ constructor(
                     val hideVideoSongs = context.dataStore.get(HideVideoSongsKey, false)
                     // The song filter only covers tracks registered with YouTube
                     // Music; covers, piano arrangements and other uploads live
-                    // under the video filter. Both run in parallel so the extra
-                    // request doesn't stretch the caller's search timeout.
-                    val (songHits, videoHits) = coroutineScope {
+                    // under the video filter, and some uploads only show up in
+                    // www.youtube.com's own search. All three run in parallel so
+                    // the extra requests don't stretch the caller's search timeout.
+                    val (songHits, videoHits, web) = coroutineScope {
                         val songs = async {
                             searchOnline(query, YouTube.SearchFilter.FILTER_SONG, hideExplicit, hideVideoSongs)
                         }
@@ -895,14 +899,22 @@ constructor(
                             if (hideVideoSongs) emptyList()
                             else searchOnline(query, YouTube.SearchFilter.FILTER_VIDEO, hideExplicit, false)
                         }
-                        songs.await() to videos.await()
+                        val web = async {
+                            if (hideVideoSongs) WebSearch(emptyList(), null) else searchWeb(query)
+                        }
+                        Triple(songs.await(), videos.await(), web.await())
                     }
-                    // Callers usually show only the first page, so reserve a few
-                    // top slots for videos before the songs crowd them out.
+                    searchWarning = web.warning
+                    val musicIds = (songHits + videoHits).mapTo(HashSet()) { it.id }
+                    val webHits = web.items.filterNot { it.id in musicIds }
+                    // Callers usually show only the first page, so reserve top
+                    // slots for each source before the songs crowd them out.
                     val onlineResults = (songHits.take(ONLINE_SONG_SLOTS) +
                         videoHits.take(ONLINE_VIDEO_SLOTS) +
+                        webHits.take(ONLINE_WEB_SLOTS) +
                         songHits.drop(ONLINE_SONG_SLOTS) +
-                        videoHits.drop(ONLINE_VIDEO_SLOTS))
+                        videoHits.drop(ONLINE_VIDEO_SLOTS) +
+                        webHits.drop(ONLINE_WEB_SLOTS))
                         .distinctBy { it.id }
                         .filter { onlineSong ->
                             !allLocalSongs.any { localSong ->
@@ -952,14 +964,91 @@ constructor(
                 
                 // Media3 rejects any page whose item count exceeds pageSize, so
                 // hand back only the slice the browser asked for. Search results
-                // combine local songs and YouTube hits in one ranked list.
-                LibraryResult.ofItemList(searchResults.paginate(page, pageSize), params)
+                // combine local songs and YouTube hits in one ranked list, with
+                // clear hits lifted out of their source group to the top.
+                val ranked = SearchRanking.promoteHits(
+                    query,
+                    searchResults,
+                    title = { it.mediaMetadata.title?.toString().orEmpty() },
+                    artist = { it.mediaMetadata.artist?.toString().orEmpty() },
+                )
+                LibraryResult.ofItemList(
+                    ranked.paginate(page, pageSize),
+                    withSearchWarning(params, searchWarning),
+                )
 
             } catch (e: Exception) {
                 reportException(e)
                 LibraryResult.ofItemList(emptyList(), params)
             }
         }
+    }
+
+    /** www.youtube.com search outcome; [warning] is set when it could not contribute. */
+    private data class WebSearch(val items: List<SongItem>, val warning: String?)
+
+    /**
+     * Never throws: the main site's protocol changes more often than YouTube
+     * Music's, so a failure here only drops these extra results and flags the
+     * search with a warning the browser can show. The time cap keeps a slow
+     * main site from holding back the other sources' results.
+     */
+    private suspend fun searchWeb(query: String): WebSearch {
+        val response = withTimeoutOrNull(WEB_SEARCH_TIMEOUT_MS) { YouTube.searchWebVideos(query) }
+            ?: run {
+                Timber.tag(TAG).w("YouTube web search timed out after ${WEB_SEARCH_TIMEOUT_MS}ms")
+                return WebSearch(emptyList(), SEARCH_WARNING_WEB_UNAVAILABLE)
+            }
+        return response.fold(
+            onSuccess = { result ->
+                when (result) {
+                    is WebSearchPage.Result.Videos -> WebSearch(
+                        result.items.filter { (it.duration ?: 0) in WEB_MIN_DURATION_S..WEB_MAX_DURATION_S },
+                        null,
+                    )
+                    is WebSearchPage.Result.UnknownFormat -> {
+                        reportException(IllegalStateException("YouTube web search format changed: ${result.reason}"))
+                        WebSearch(emptyList(), SEARCH_WARNING_WEB_FORMAT_CHANGED)
+                    }
+                }
+            },
+            onFailure = { e ->
+                Timber.tag(TAG).w(e, "YouTube web search failed")
+                WebSearch(emptyList(), SEARCH_WARNING_WEB_UNAVAILABLE)
+            },
+        )
+    }
+
+    /**
+     * Voice fallback for uploads YouTube Music's search never returns: match
+     * the request against www.youtube.com results. Only runs when nothing
+     * local or on YouTube Music matched; null whenever it can't help.
+     */
+    private suspend fun findOnWeb(query: String): Song? {
+        if (context.dataStore.get(HideVideoSongsKey, false)) return null
+        val items = searchWeb(query).items
+        if (items.isEmpty()) return null
+        return try {
+            database.withTransaction { items.forEach { insert(it.toMediaMetadata()) } }
+            val songs = items.mapNotNull { database.song(it.id).first() }
+            VoiceSearchMatcher.findBest(query, songs)
+        } catch (e: Exception) {
+            reportException(e)
+            null
+        }
+    }
+
+    private fun withSearchWarning(
+        params: MediaLibraryService.LibraryParams?,
+        warning: String?,
+    ): MediaLibraryService.LibraryParams? {
+        if (warning == null) return params
+        return MediaLibraryService.LibraryParams.Builder()
+            .setOffline(params?.isOffline ?: false)
+            .setRecent(params?.isRecent ?: false)
+            .setSuggested(params?.isSuggested ?: false)
+            .setExtras(Bundle(params?.extras ?: Bundle.EMPTY).apply { putString(EXTRA_SEARCH_WARNING, warning) })
+            .build()
     }
 
     private suspend fun searchOnline(
@@ -1178,8 +1267,10 @@ constructor(
                                 synchronized(searchResults) { searchResults.toList() }
                             // Titles often carry suffixes like "(Official Video)" or
                             // "(Live)" that the matcher rejects. YouTube's top hit is
-                            // still the best fallback for a voice request.
+                            // still the best fallback for a voice request, once the
+                            // main site has had a chance to supply a real match.
                             VoiceSearchMatcher.findBest(searchQuery, snapshot)
+                                ?: findOnWeb(searchQuery)
                                 ?: onlineSongs.firstOrNull()
                         } else {
                             searchResults.firstOrNull { it.id == songId }
@@ -1324,9 +1415,29 @@ internal const val MAX_ANDROID_AUTO_PAGE_SIZE = 500
 
 private const val TAG = "MediaLibrarySession"
 
-// Leading online search slots: songs first, then videos, then the rest of each.
-private const val ONLINE_SONG_SLOTS = 14
-private const val ONLINE_VIDEO_SLOTS = 6
+// Leading online search slots per source: songs, then videos, then main-site
+// videos, then the rest of each.
+private const val ONLINE_SONG_SLOTS = 15
+private const val ONLINE_VIDEO_SLOTS = 8
+private const val ONLINE_WEB_SLOTS = 7
+
+// Main-site results outside this range are clips, compilations or streams.
+private const val WEB_MIN_DURATION_S = 30
+private const val WEB_MAX_DURATION_S = 15 * 60
+
+// Browsers such as mingyue give a whole search about 4 s; leave the other
+// sources room to finish when the main site is slow.
+private const val WEB_SEARCH_TIMEOUT_MS = 2_500L
+
+/**
+ * Search result extra (in the LibraryResult params) naming a source that
+ * could not contribute: [SEARCH_WARNING_WEB_UNAVAILABLE] when the
+ * www.youtube.com request failed, [SEARCH_WARNING_WEB_FORMAT_CHANGED] when its
+ * response no longer parses.
+ */
+const val EXTRA_SEARCH_WARNING = "com.metrolist.music.SEARCH_WARNING"
+const val SEARCH_WARNING_WEB_UNAVAILABLE = "web_search_unavailable"
+const val SEARCH_WARNING_WEB_FORMAT_CHANGED = "web_search_format_changed"
 
 internal data class AndroidAutoPageRequest(
     val offset: Int,

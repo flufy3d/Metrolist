@@ -68,6 +68,7 @@ import com.metrolist.innertube.pages.SearchResult
 import com.metrolist.innertube.pages.SearchSuggestionPage
 import com.metrolist.innertube.pages.SearchSummary
 import com.metrolist.innertube.pages.SearchSummaryPage
+import com.metrolist.innertube.pages.WebSearchPage
 import com.metrolist.innertubex.models.YouTubeClient.Companion.WEB
 import com.metrolist.innertubex.models.YouTubeClient.Companion.WEB_REMIX
 import io.ktor.client.call.body
@@ -77,6 +78,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import timber.log.Timber
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -353,6 +355,21 @@ object YouTube {
                 items = searchItems.distinctBy { it.id },
                 continuation = searchContinuation,
             )
+        }
+
+    /**
+     * Video search on www.youtube.com, for uploads YouTube Music's own search
+     * never returns. A failed request is a failed [Result]; a response in a
+     * layout the parser no longer understands is [WebSearchPage.Result.UnknownFormat].
+     */
+    suspend fun searchWebVideos(query: String): Result<WebSearchPage.Result> =
+        try {
+            val response = innerTube.search(YouTubeClient.WEB, query, WEB_SEARCH_FILTER_VIDEO).body<JsonObject>()
+            Result.success(WebSearchPage.parse(response))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
 
     suspend fun searchContinuation(
@@ -3217,6 +3234,9 @@ object YouTube {
     }
 
     const val MAX_GET_QUEUE_SIZE = 1000
+
+    // www.youtube.com search filter: type = video.
+    private const val WEB_SEARCH_FILTER_VIDEO = "EgIQAQ%3D%3D"
 
     /**
      * Upload a song to YouTube Music without buffering the file in memory.
