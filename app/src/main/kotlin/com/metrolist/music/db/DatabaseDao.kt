@@ -57,6 +57,7 @@ import com.metrolist.music.models.MediaMetadata
 import com.metrolist.music.models.toMediaMetadata
 import com.metrolist.music.ui.utils.resize
 import com.metrolist.music.utils.ArtistNameAliases
+import com.metrolist.music.utils.ChineseVariants
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -1401,44 +1402,74 @@ interface DatabaseDao {
         SongSortType.PLAY_TIME -> downloadedPodcastEpisodesByPlayTimeAsc()
     }.map { it.reversed(descending) }
 
-    @Transaction
-    @Query("SELECT * FROM song WHERE title LIKE '%' || :query || '%' AND inLibrary IS NOT NULL LIMIT :previewSize")
+    // Song searches match through ChineseVariants.containsGlob, so a simplified
+    // query finds a traditional title and vice versa. SQLite's LOWER() and
+    // the pattern both fold ASCII only, matching LIKE's case-insensitivity.
     fun searchSongs(
         query: String,
         previewSize: Int = Int.MAX_VALUE,
+    ): Flow<List<Song>> = searchSongsByGlob(ChineseVariants.containsGlob(query), previewSize)
+
+    @Transaction
+    @Query("SELECT * FROM song WHERE LOWER(title) GLOB :pattern AND inLibrary IS NOT NULL LIMIT :previewSize")
+    fun searchSongsByGlob(
+        pattern: String,
+        previewSize: Int,
     ): Flow<List<Song>>
+
+    /**
+     * Searches songs the user owns by title, artist, album or playlist name.
+     *
+     * The song table also caches every online search result ever shown, so
+     * only rows the user actually keeps count: in the library, liked, played,
+     * downloaded, local or uploaded files, or in one of their playlists.
+     */
+    fun searchSongsExtended(
+        query: String,
+        previewSize: Int = Int.MAX_VALUE,
+    ): Flow<List<Song>> = searchSongsExtendedByGlob(ChineseVariants.containsGlob(query), previewSize)
 
     @Transaction
     @Query(
         """
     SELECT * FROM song 
     WHERE (
-        title LIKE '%' || :query || '%' 
+        LOWER(title) GLOB :pattern 
         OR EXISTS (
             SELECT 1 FROM song_artist_map 
             JOIN artist ON song_artist_map.artistId = artist.id 
             WHERE song_artist_map.songId = song.id 
-            AND artist.name LIKE '%' || :query || '%'
+            AND LOWER(artist.name) GLOB :pattern
         ) 
         OR EXISTS (
             SELECT 1 FROM album 
             WHERE album.id = song.albumId 
-            AND album.title LIKE '%' || :query || '%'
+            AND LOWER(album.title) GLOB :pattern
         )
         OR EXISTS (
             SELECT 1 FROM playlist_song_map 
             JOIN playlist ON playlist_song_map.playlistId = playlist.id 
             WHERE playlist_song_map.songId = song.id 
-            AND playlist.name LIKE '%' || :query || '%'
+            AND LOWER(playlist.name) GLOB :pattern
         )
+    )
+    AND (
+        inLibrary IS NOT NULL
+        OR liked
+        OR totalPlayTime > 0
+        OR isDownloaded
+        OR dateDownload IS NOT NULL
+        OR isLocal
+        OR isUploaded
+        OR EXISTS (SELECT 1 FROM playlist_song_map WHERE playlist_song_map.songId = song.id)
     )
     ORDER BY totalPlayTime DESC, id ASC
     LIMIT :previewSize
     """
     )
-    fun searchSongsExtended(
-        query: String,
-        previewSize: Int = Int.MAX_VALUE,
+    fun searchSongsExtendedByGlob(
+        pattern: String,
+        previewSize: Int,
     ): Flow<List<Song>>
 
     @Transaction

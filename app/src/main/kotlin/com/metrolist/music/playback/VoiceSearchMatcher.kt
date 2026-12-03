@@ -1,11 +1,13 @@
 package com.metrolist.music.playback
 
 import com.metrolist.music.db.entities.Song
+import com.metrolist.music.utils.ChineseVariants
 
 object VoiceSearchMatcher {
     const val STRONG_MATCH_THRESHOLD = 0.60
     private val PUNCTUATION_REGEX = Regex("[^\\p{L}\\p{N}\\s]")
     const val FUZZY_THRESHOLD = 0.85
+    const val CONTAINED_SCORE = 0.90
 
     data class ScoredSong(
         val song: Song,
@@ -13,7 +15,7 @@ object VoiceSearchMatcher {
     )
 
     fun rankAll(query: String, candidates: List<Song>): List<ScoredSong> {
-        val queryLower = query.lowercase().trim()
+        val queryLower = fold(query)
         val queryTokens = tokenize(queryLower)
         if (queryTokens.isEmpty()) return emptyList()
 
@@ -35,7 +37,7 @@ object VoiceSearchMatcher {
         queryTokens: Set<String>,
         isTooGeneric: Boolean,
     ): Double {
-        val title = song.title.lowercase().trim()
+        val title = fold(song.title)
         val titleTokens = tokenize(title)
 
         if (titleTokens == queryTokens || title == queryLower) return 1.0
@@ -45,14 +47,31 @@ object VoiceSearchMatcher {
         if (remaining.isEmpty()) return 0.5     // The query was purely artist name, so return moderate confidence
         if (titleTokens == remaining) return 0.95
         if (isTooGeneric) return 0.0
+        if (containsChineseTokens(remaining, title)) return CONTAINED_SCORE
 
         return fuzzyScore(remaining, titleTokens)
     }
 
+    /**
+     * Chinese titles have no spaces, so "外挂满天飞" is one token and never
+     * equals the title token "rivals外挂满天飞". Treat the title as a match when
+     * the query has Chinese and every remaining token appears in it verbatim.
+     */
+    private fun containsChineseTokens(tokens: Set<String>, title: String): Boolean {
+        if (tokens.none { token -> token.any { it.isHan() } }) return false
+        val compactTitle = PUNCTUATION_REGEX.replace(title, "").filterNot { it.isWhitespace() }
+        return tokens.all { compactTitle.contains(it) }
+    }
+
+    private fun Char.isHan() = Character.UnicodeScript.of(code) == Character.UnicodeScript.HAN
+
+    /** Lower-cases and folds traditional Chinese to simplified, so both scripts compare equal. */
+    private fun fold(text: String) = ChineseVariants.toCanonical(text.lowercase().trim())
+
     private fun stripArtistTokens(queryTokens: Set<String>, song: Song): Set<String> {
         val remaining = queryTokens.toMutableSet()
         song.artists.forEach { artist ->
-            val artistTokens = tokenize(artist.name.lowercase())
+            val artistTokens = tokenize(fold(artist.name))
             remaining.removeIf { queryToken ->
                 if (queryToken.length < 4) artistTokens.contains(queryToken)
                 else artistTokens.any { artistToken -> jaroWinkler(queryToken, artistToken) >= 0.85 }

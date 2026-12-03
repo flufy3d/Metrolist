@@ -133,4 +133,44 @@ class VoiceSearchMatcherTest {
         )
         assertEquals("not-first: correct winner", "Bohemian Rhapsody", best?.title)
     }
+
+    // Chinese
+    @Test
+    fun `simplified voice query matches a traditional title`() {
+        val turtle = song("E隻烏龜【RIVALS外掛滿天飛】音樂", "E隻烏龜")
+        val candidates = listOf(song("外挂人生", "Someone"), turtle)
+        assertEquals("contained: title found", turtle.title, VoiceSearchMatcher.findBest("外挂满天飞", candidates)?.title)
+        assertEquals(
+            "contained: artist stripped first",
+            turtle.title,
+            VoiceSearchMatcher.findBest("E只乌龟 外挂满天飞", candidates)?.title,
+        )
+        assertEquals(
+            "contained: score",
+            VoiceSearchMatcher.CONTAINED_SCORE,
+            VoiceSearchMatcher.rankAll("外挂满天飞", listOf(turtle)).first().score,
+            0.0,
+        )
+    }
+
+    @Test
+    fun `traditional artist is stripped from a simplified query`() {
+        val sunny = song("晴天", "周杰倫")
+        val ranked = VoiceSearchMatcher.rankAll("晴天 周杰伦", listOf(song("雨天", "孙燕姿"), sunny))
+        assertEquals("artist strip: winner", "晴天", ranked.first().song.title)
+        assertEquals("artist strip: score", 0.95, ranked.first().score, 0.0)
+    }
+
+    @Test
+    fun `short chinese query still needs an exact title`() {
+        assertNull(
+            "generic: no containment",
+            VoiceSearchMatcher.findBest("晴天", listOf(song("晴天娃娃", "Someone"))),
+        )
+        assertEquals(
+            "generic: exact across scripts",
+            "後來",
+            VoiceSearchMatcher.findBest("后来", listOf(song("後來", "劉若英")))?.title,
+        )
+    }
 }
